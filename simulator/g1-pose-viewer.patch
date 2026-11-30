@@ -1,0 +1,536 @@
+diff --git a/index.html b/index.html
+index 8b47afe..b85ab58 100644
+--- a/index.html
++++ b/index.html
+@@ -22,9 +22,6 @@
+                  user-select: none; /* Non-prefixed version, currently supported by Chrome, Edge, Opera and Firefox */">
+         <h1 hidden></h1> <!-- Puts the Lighthouse Score over 90 heheh-->
+ 
+-		<!-- Import maps polyfill -->
+-		<script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
+-
+         <!-- Allows three.js Examples to work without building -->
+         <script type="importmap">
+             { "imports": { "three": "./node_modules/three/build/three.module.js", "three/addons/": "./node_modules/three/examples/jsm/"} }
+diff --git a/run_server.py b/run_server.py
+index 3087e14..f81dd88 100644
+--- a/run_server.py
++++ b/run_server.py
+@@ -1,9 +1,30 @@
+ import http.server
+ import socketserver
+ import os
++import json
++import math
++from datetime import datetime
++from pathlib import Path
++from tempfile import NamedTemporaryFile
++from uuid import uuid4
+ 
+-PORT = 8000
++PORT = 8766
+ DIRECTORY = os.path.dirname(os.path.abspath(__file__))
++POSE_DIRECTORY = Path(DIRECTORY).parents[1] / 'backend' / 'data'
++
++
++def valid_pose(pose):
++    if not isinstance(pose, dict) or pose.get('format') != 'g1-pose-keyframes-v1':
++        return False
++    if pose.get('scene') != 'unitree_g1/scene.xml':
++        return False
++    duration, fps, frames = (pose.get(key) for key in ('transitionSeconds', 'fps', 'keyframes'))
++    return (type(duration) in (int, float) and 0.3 <= duration <= 8
++            and type(fps) is int and 15 <= fps <= 60
++            and isinstance(frames, list) and 1 <= len(frames) <= 120
++            and all(isinstance(frame, list) and len(frame) == 36 and
++                    all(type(value) in (int, float) and math.isfinite(value) for value in frame)
++                    for frame in frames))
+ 
+ class Handler(http.server.SimpleHTTPRequestHandler):
+     def __init__(self, *args, **kwargs):
+@@ -15,13 +36,87 @@ class Handler(http.server.SimpleHTTPRequestHandler):
+         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+         super().end_headers()
+ 
+-print(f"Serving HTTP on 0.0.0.0 port {PORT} (http://localhost:{PORT}/) ...")
++    def do_GET(self):
++        if self.path != '/saved-wai':
++            return super().do_GET()
++        if self.headers.get('Host') not in (f'127.0.0.1:{PORT}', f'localhost:{PORT}'):
++            self.send_error(403)
++            return
++        try:
++            with (POSE_DIRECTORY / 'g1-wai-keyframes.json').open('rb') as file:
++                payload = file.read(1024 * 1024 + 1)
++            pose = json.loads(payload) if len(payload) <= 1024 * 1024 else None
++            if not valid_pose(pose) or len(pose['keyframes']) < 2:
++                self.send_error(422, 'Invalid saved wai pose')
++                return
++        except FileNotFoundError:
++            self.send_error(404, 'Saved wai pose not found')
++            return
++        except (OSError, ValueError, OverflowError):
++            self.send_error(422, 'Cannot read saved wai pose')
++            return
++        self.send_response(200)
++        self.send_header('Content-Type', 'application/json')
++        self.send_header('Content-Length', str(len(payload)))
++        self.end_headers()
++        self.wfile.write(payload)
++
++    def do_POST(self):
++        if self.path != '/save-pose':
++            self.send_error(404)
++            return
++        host = self.headers.get('Host')
++        if (host not in (f'127.0.0.1:{PORT}', f'localhost:{PORT}')
++                or self.headers.get('Origin') != f'http://{host}'):
++            self.send_error(403, 'Only the local pose viewer can save poses')
++            return
++        if self.headers.get_content_type() != 'application/json':
++            self.send_error(415)
++            return
++        try:
++            length = int(self.headers.get('Content-Length', '0'))
++            if not 0 < length <= 1024 * 1024:
++                self.send_error(413)
++                return
++            pose = json.loads(self.rfile.read(length))
++            if not valid_pose(pose):
++                self.send_error(400, 'Invalid G1 pose file')
++                return
++        except (ValueError, OverflowError):
++            self.send_error(400, 'Invalid G1 pose file')
++            return
++
++        filename = f'g1-wai-keyframes-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}.json'
++        record = {key: pose[key] for key in ('format', 'scene', 'transitionSeconds', 'fps', 'keyframes')}
++        temporary = None
++        try:
++            POSE_DIRECTORY.mkdir(parents=True, exist_ok=True)
++            with NamedTemporaryFile(mode='w', dir=POSE_DIRECTORY, encoding='utf-8', delete=False) as file:
++                temporary = Path(file.name)
++                json.dump(record, file, allow_nan=False, indent=2)
++                file.write('\n')
++            temporary.rename(POSE_DIRECTORY / filename)
++        except OSError:
++            self.send_error(500, 'Could not save the pose in backend/data')
++            return
++        finally:
++            if temporary is not None:
++                temporary.unlink(missing_ok=True)
++
++        response = json.dumps({'path': f'backend/data/{filename}'}).encode('utf-8')
++        self.send_response(201)
++        self.send_header('Content-Type', 'application/json')
++        self.send_header('Content-Length', str(len(response)))
++        self.end_headers()
++        self.wfile.write(response)
++
++print(f"Serving on http://localhost:{PORT}/ ...")
+ print(f"Serving directory: {DIRECTORY}")
+ 
+ class MyTCPServer(socketserver.TCPServer):
+     allow_reuse_address = True
+ 
+-with MyTCPServer(("", PORT), Handler) as httpd:
++with MyTCPServer(("127.0.0.1", PORT), Handler) as httpd:
+     try:
+         httpd.serve_forever()
+     except KeyboardInterrupt:
+diff --git a/src/main.js b/src/main.js
+index e52a932..ddddb33 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -24,7 +24,7 @@ export class MuJoCoDemo {
+     this.data = null;
+ 
+     // Define Random State Variables
+-    this.params = { scene: initialScene, paused: false, help: false, ctrlnoiserate: 0.0, ctrlnoisestd: 0.0, keyframeNumber: 0 };
++    this.params = { scene: initialScene, paused: true, help: false, ctrlnoiserate: 0.0, ctrlnoisestd: 0.0, keyframeNumber: 0 };
+     this.mujoco_time = 0.0;
+     this.bodies = {}, this.lights = {};
+     this.tmpVec = new THREE.Vector3();
+@@ -121,7 +121,8 @@ export class MuJoCoDemo {
+ 
+     this.controls.update();
+ 
+-    if (!this.params["paused"]) {
++    const savedWaiFps = this._pbFps;
++    if (!this.params["paused"] && savedWaiFps == null) {
+       let timestep = this.model.opt.timestep;
+       if (timeMS - this.mujoco_time > 35.0) { this.mujoco_time = timeMS; }
+       while (this.mujoco_time < timeMS) {
+@@ -162,15 +163,26 @@ export class MuJoCoDemo {
+         this.mujoco_time += timestep * 1000.0;
+       }
+ 
+-    } else if (this.params["paused"]) {
++    } else {
+       // ── Playback mode: consume one frame per RAF tick, time-gated ─────────
+-      if (this._pbFrames && this._pbIdx < this._pbFrames.length) {
+-        const fps = this.params.kfFPS || 30;
+-        const msPerFrame = 1000 / fps;
+-        // Only advance to the next frame when enough time has passed
+-        if (!this._pbLastFrameTime || (timeMS - this._pbLastFrameTime) >= msPerFrame) {
++      if (this._pbFrames) {
++        let frameIndex = this._pbIdx;
++        if (savedWaiFps != null) {
++          // Use elapsed time so the saved hold lasts as long as the pose file specifies.
++          if (this._pbIdx === 0) this._pbStartTime = timeMS;
++          frameIndex = Math.floor((timeMS - this._pbStartTime) * savedWaiFps / 1000);
++        }
++
++        const msPerFrame = 1000 / (this.params.kfFPS || 30);
++        if (frameIndex >= this._pbFrames.length) {
++          this._pbFrames = null;
++          if (this._pbOnDone) { this._pbOnDone(); this._pbOnDone = null; }
++        } else if (frameIndex >= this._pbIdx && (
++          savedWaiFps != null || !this._pbLastFrameTime || timeMS - this._pbLastFrameTime >= msPerFrame
++        )) {
+           this._pbLastFrameTime = timeMS;
+-          const f = this._pbFrames[this._pbIdx++];
++          const f = this._pbFrames[frameIndex];
++          this._pbIdx = frameIndex + 1;
+           // Restore qpos (actual joint angles) — not ctrl (target commands).
+           // mj_forward computes xpos/xquat from qpos, which the body-transform
+           // block below uses to move the Three.js meshes.
+@@ -179,11 +191,6 @@ export class MuJoCoDemo {
+           if (this._pbSliderSync) this._pbSliderSync(this.data.ctrl);
+         }
+ 
+-      } else if (this._pbFrames && this._pbIdx >= this._pbFrames.length) {
+-
+-        // Playback finished
+-        this._pbFrames = null;
+-        if (this._pbOnDone) { this._pbOnDone(); this._pbOnDone = null; }
+       } else {
+         // Normal paused drag-handling
+         this.dragStateManager.update();
+diff --git a/src/mujocoUtils.js b/src/mujocoUtils.js
+index 9206360..d8ac1a8 100644
+--- a/src/mujocoUtils.js
++++ b/src/mujocoUtils.js
+@@ -2,12 +2,20 @@ import * as THREE from 'three';
+ import { Reflector } from './utils/Reflector.js';
+ import { MuJoCoDemo } from './main.js';
+ 
++function resetToStandingPose(mujoco, model, data) {
++  const standingKeyframe = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY.value, 'stand');
++  if (standingKeyframe >= 0) {
++    mujoco.mj_resetDataKeyframe(model, data, standingKeyframe);
++  } else {
++    mujoco.mj_resetData(model, data);
++  }
++}
++
+ export async function reloadFunc() {
+   // Delete the old scene and load the new scene
+   this.scene.remove(this.scene.getObjectByName("MuJoCo Root"));
+   [this.model, this.data, this.bodies, this.lights] =
+     await loadSceneFromURL(this.mujoco, this.params.scene, this);
+-  this.mujoco.mj_forward(this.model, this.data);
+   for (let i = 0; i < this.updateGUICallbacks.length; i++) {
+     this.updateGUICallbacks[i](this.model, this.data, this.params);
+   }
+@@ -62,12 +70,62 @@ export function setupGUI(parentContext) {
+   document.addEventListener('keydown', (e) => {
+     if (e.ctrlKey && e.code === 'KeyL') { reload(); e.preventDefault(); }
+   });
+-  const resetSim = () => {
+-    parentContext.mujoco.mj_resetData(parentContext.model, parentContext.data);
++  let previousPose;
++  const savePreviousPose = () => {
++    const { model, data } = parentContext;
++    previousPose = { model, qpos: data.qpos.slice(), ctrl: data.ctrl.slice() };
++  };
++  const refreshPose = () => {
+     parentContext.mujoco.mj_forward(parentContext.model, parentContext.data);
++    for (let i = 0; i < parentContext.model.nu; i++) {
++      const name = getActuatorName(i);
++      if (name in parentContext.params) parentContext.params[name] = parentContext.data.ctrl[i];
++    }
++  };
++  const resetSim = () => {
++    if (parentContext._pbFrames) return;
++    savePreviousPose();
++    pauseSimulation.setValue(true);
++    resetToStandingPose(parentContext.mujoco, parentContext.model, parentContext.data);
++    refreshPose();
++  };
++  const undoPose = () => {
++    const { model, data } = parentContext;
++    if (parentContext._pbFrames || previousPose?.model !== model) return;
++    pauseSimulation.setValue(true);
++    data.qpos.set(previousPose.qpos);
++    data.ctrl.set(previousPose.ctrl);
++    data.qvel.fill(0);
++    previousPose = undefined;
++    refreshPose();
++  };
++  const restoreScreenshotPose = () => {
++    if (parentContext._pbFrames) return;
++    savePreviousPose();
++    pauseSimulation.setValue(true);
++    const { model, data, mujoco } = parentContext;
++    mujoco.mj_resetData(model, data);
++    const screenshotPose = {
++      waist_pitch: 0.1,
++      left_shoulder_pitch: -0.4, left_shoulder_roll: 0.35, left_shoulder_yaw: -0.5,
++      left_elbow: -0.3, left_wrist_roll: -0.2, left_wrist_pitch: 0, left_wrist_yaw: 0.5,
++      right_shoulder_pitch: -0.4, right_shoulder_roll: 0.35, right_shoulder_yaw: 0.5,
++      right_elbow: -0.3, right_wrist_roll: 0.2, right_wrist_pitch: 0.1, right_wrist_yaw: -0.5,
++    };
++    for (let i = 0; i < model.nu; i++) {
++      const name = getActuatorName(i).replace(/_joint$/, '');
++      if (!Object.hasOwn(screenshotPose, name)) continue;
++      const position = screenshotPose[name];
++      data.ctrl[i] = position;
++      data.qpos[model.jnt_qposadr[model.actuator_trnid[2 * i]]] = position;
++    }
++    refreshPose();
+   };
+   simFolder.add({ reset: resetSim }, 'reset').name('Reset  [Backspace]');
++  simFolder.add({ undoPose }, 'undoPose').name('Undo Reset / Restore');
++  simFolder.add({ restoreScreenshotPose }, 'restoreScreenshotPose').name('Restore Screenshot Pose');
+   document.addEventListener('keydown', (e) => {
++    if (e.target instanceof HTMLElement && (e.target.matches('input, textarea') || e.target.isContentEditable)) return;
+     if (e.code === 'Backspace') { resetSim(); e.preventDefault(); }
+   });
+   document.addEventListener('keydown', (e) => {
+@@ -93,6 +151,8 @@ export function setupGUI(parentContext) {
+ 
+   let limbFolders = {};
+   const actuatorFolder = parentContext.gui.addFolder('🦾 Joints');
++  parentContext.params.mirrorArms = false;
++  actuatorFolder.add(parentContext.params, 'mirrorArms').name('Mirror Arms');
+   LIMB_GROUPS.forEach(g => {
+     limbFolders[g.label] = actuatorFolder.addFolder(g.label);
+     limbFolders[g.label].close();
+@@ -115,27 +175,40 @@ export function setupGUI(parentContext) {
+ 
+   const addActuators = (model, data) => {
+     const range = model.actuator_ctrlrange;
++    const actuatorIds = new Map(Array.from({ length: model.nu }, (_, i) => [getActuatorName(i), i]));
++    const setPosition = (index, value) => {
++      data.ctrl[index] = value;
++      if (parentContext.params.paused) {
++        const jointId = model.actuator_trnid[2 * index];
++        data.qpos[model.jnt_qposadr[jointId]] = value;
++      }
++    };
+     const guis = [];
+     for (let i = 0; i < model.nu; i++) {
+       if (!model.actuator_ctrllimited[i]) continue;
+       const name = getActuatorName(i);
+       const label = name.replace(/_joint$/, '').replace(/_/g, ' ');
+-      parentContext.params[name] = 0.0;
++      parentContext.params[name] = data.ctrl[i];
+       const g = getFolder(name)
+         .add(parentContext.params, name, range[2 * i], range[2 * i + 1], 0.001)
+         .name(label).listen();
+       guis.push(g);
+       g.onChange(v => {
+-        data.ctrl[i] = v;
+-        // If the simulation is paused, run physics substeps so that qpos
+-        // converges to the new ctrl target immediately (otherwise qpos stays
+-        // frozen and the robot won't visually move, and keyframe snapshots
+-        // would not reflect the desired pose).
+-        if (parentContext.params.paused) {
+-          for (let s = 0; s < 200; s++) {
+-            parentContext.mujoco.mj_step(parentContext.model, parentContext.data);
++        setPosition(i, v);
++        const arm = /^(left|right)_(shoulder_(?:pitch|roll|yaw)|elbow|wrist_(?:pitch|roll|yaw))_joint$/.exec(name);
++        if (parentContext.params.mirrorArms && arm) {
++          const otherName = `${arm[1] === 'left' ? 'right' : 'left'}_${arm[2]}_joint`;
++          const other = actuatorIds.get(otherName);
++          if (other !== undefined && model.actuator_ctrllimited[other]) {
++            const mirrorSign = /_(roll|yaw)$/.test(arm[2]) ? -1 : 1;
++            const mirrored = Math.max(range[2 * other], Math.min(range[2 * other + 1], mirrorSign * v));
++            parentContext.params[otherName] = mirrored;
++            setPosition(other, mirrored);
+           }
+         }
++        if (parentContext.params.paused) {
++          parentContext.mujoco.mj_forward(model, data);
++        }
+       });
+ 
+     }
+@@ -197,12 +270,12 @@ export function setupGUI(parentContext) {
+   };
+ 
+   // ── Build interpolated per-frame ctrl array ───────────────────────────────
+-  const buildFrames = (fps, secPerTransition) => {
++  const buildFrames = (fps, secPerTransition, keyframes = savedKeyframes) => {
+     const fpt = Math.max(1, Math.round(fps * secPerTransition));
+     const frames = [];
+-    for (let k = 0; k < savedKeyframes.length - 1; k++) {
+-      const A = savedKeyframes[k];
+-      const B = savedKeyframes[k + 1];
++    for (let k = 0; k < keyframes.length - 1; k++) {
++      const A = keyframes[k];
++      const B = keyframes[k + 1];
+       for (let f = 0; f < fpt; f++) {
+         const t = f / fpt;
+         const ctrl = new Float32Array(A.length);
+@@ -211,7 +284,7 @@ export function setupGUI(parentContext) {
+       }
+     }
+     // Hold final pose for 1 s
+-    const last = savedKeyframes[savedKeyframes.length - 1];
++    const last = keyframes[keyframes.length - 1];
+     for (let h = 0; h < fps; h++) frames.push(new Float32Array(last));
+     return frames;
+   };
+@@ -240,10 +313,128 @@ export function setupGUI(parentContext) {
+   }
+ 
+   parentContext.params.kfDuration = 1.5;
+-  kfFolder.add(parentContext.params, 'kfDuration', 0.3, 8.0, 0.1).name('Transition (s)');
++  kfFolder.add(parentContext.params, 'kfDuration', 0.3, 8.0, 0.1).name('Transition (s)').listen();
+ 
+   parentContext.params.kfFPS = 30;
+-  kfFolder.add(parentContext.params, 'kfFPS', 15, 60, 1).name('FPS');
++  kfFolder.add(parentContext.params, 'kfFPS', 15, 60, 1).name('FPS').listen();
++
++  const poseForSaving = () => {
++    if (savedKeyframes.length === 0) {
++      alert('Save a keyframe before exporting the pose file.');
++      return null;
++    }
++    return {
++      format: 'g1-pose-keyframes-v1',
++      scene: parentContext.params.scene,
++      transitionSeconds: parentContext.params.kfDuration,
++      fps: parentContext.params.kfFPS,
++      keyframes: savedKeyframes.map(frame => Array.from(frame)),
++    };
++  };
++
++  const savePoseFile = () => {
++    const pose = poseForSaving();
++    if (!pose) return;
++    const url = URL.createObjectURL(new Blob([JSON.stringify(pose, null, 2)], { type: 'application/json' }));
++    const link = document.createElement('a');
++    link.href = url;
++    link.download = 'g1-wai-keyframes.json';
++    link.click();
++    setTimeout(() => URL.revokeObjectURL(url), 1000);
++  };
++
++  let savingPose = false;
++  const saveToProject = async () => {
++    if (savingPose) return;
++    const pose = poseForSaving();
++    if (!pose) return;
++    savingPose = true;
++    try {
++      const response = await fetch('/save-pose', {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify(pose),
++      });
++      if (!response.ok) throw new Error(`Save failed (${response.status}). You can use Save Pose JSON to keep a copy.`);
++      const { path } = await response.json();
++      alert(`Saved ${pose.keyframes.length} keyframes to ${path}`);
++    } catch (error) {
++      alert(error.message);
++    } finally {
++      savingPose = false;
++    }
++  };
++
++  const loadPoseFile = () => {
++    if (isRecSession || parentContext._pbFrames) {
++      alert('Stop recording or playback before loading a pose file.');
++      return;
++    }
++    const input = document.createElement('input');
++    input.type = 'file';
++    input.accept = '.json,application/json';
++    input.addEventListener('change', async () => {
++      const [file] = input.files;
++      if (!file) return;
++      try {
++        if (file.size > 1024 * 1024) throw new Error('File is too large.');
++        const pose = JSON.parse(await file.text());
++        if (pose?.format !== 'g1-pose-keyframes-v1' || pose.scene !== parentContext.params.scene ||
++            !Number.isFinite(pose.transitionSeconds) || pose.transitionSeconds < 0.3 || pose.transitionSeconds > 8 ||
++            !Number.isInteger(pose.fps) || pose.fps < 15 || pose.fps > 60 ||
++            !Array.isArray(pose.keyframes) || !pose.keyframes.length || pose.keyframes.length > 120 ||
++            !pose.keyframes.every(frame => Array.isArray(frame) && frame.length === parentContext.model.nq &&
++              frame.every(Number.isFinite))) {
++          throw new Error('Pose file does not match this G1 model.');
++        }
++        if (isRecSession || parentContext._pbFrames) return;
++        if (savedKeyframes.length && !confirm('Replace the keyframes currently on this tab?')) return;
++        savedKeyframes = pose.keyframes.map(frame => Float32Array.from(frame));
++        parentContext.params.kfDuration = pose.transitionSeconds;
++        parentContext.params.kfFPS = pose.fps;
++        pauseSimulation.setValue(true);
++        parentContext.data.qpos.set(savedKeyframes[0]);
++        parentContext.mujoco.mj_forward(parentContext.model, parentContext.data);
++        updateKFCount();
++      } catch (error) {
++        alert(error.message);
++      }
++    }, { once: true });
++    input.click();
++  };
++
++  const playSavedWai = async () => {
++    if (isRecSession || parentContext._pbFrames) return;
++    try {
++      const response = await fetch('/saved-wai');
++      if (!response.ok) throw new Error(`Cannot load the saved wai (${response.status}).`);
++      const pose = await response.json();
++      if (isRecSession || parentContext._pbFrames) return;
++      if (pose.scene !== parentContext.params.scene || pose.keyframes[0].length !== parentContext.model.nq) {
++        throw new Error('The saved wai does not match this model.');
++      }
++      const { model, data, mujoco } = parentContext;
++      const previousQpos = data.qpos.slice();
++      const wasPaused = parentContext.params.paused;
++      parentContext.params.paused = true;
++      parentContext._pbFps = pose.fps;
++      parentContext._pbFrames = buildFrames(pose.fps, pose.transitionSeconds, pose.keyframes);
++      parentContext._pbIdx = 0;
++      parentContext._pbLastFrameTime = 0;
++      setHUD('▶ PLAYING SAVED WAI', 'rgba(30,140,30,0.9)');
++      parentContext._pbOnDone = () => {
++        parentContext._pbFps = undefined;
++        if (parentContext.model === model) {
++          data.qpos.set(previousQpos);
++          mujoco.mj_forward(model, data);
++        }
++        parentContext.params.paused = wasPaused;
++        removeHUD();
++      };
++    } catch (error) {
++      alert(error.message);
++    }
++  };
+ 
+   const kfActions = {
+ 
+@@ -396,6 +587,10 @@ export function setupGUI(parentContext) {
+   kfFolder.add(kfActions, 'saveKF').name('📷  Save Keyframe  [K]');
+   kfFolder.add(kfActions, 'undoKF').name('↩  Undo Last');
+   kfFolder.add(kfActions, 'playback').name('▶  Playback');
++  kfFolder.add({ playSavedWai }, 'playSavedWai').name('Play Saved Wai');
++  kfFolder.add({ saveToProject }, 'saveToProject').name('Save to Project');
++  kfFolder.add({ savePoseFile }, 'savePoseFile').name('↓  Save Pose JSON');
++  kfFolder.add({ loadPoseFile }, 'loadPoseFile').name('↑  Load Pose JSON');
+   kfFolder.add(kfActions, 'downloadVideo').name('↓  Download Video');
+   kfFolder.close();
+ 
+@@ -598,6 +793,8 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
+ 
+   let model = parent.model;
+   let data = parent.data;
++  resetToStandingPose(mujoco, model, data);
++  mujoco.mj_forward(model, data);
+ 
+   // Decode the null-terminated string names.
+   let textDecoder = new TextDecoder("utf-8");

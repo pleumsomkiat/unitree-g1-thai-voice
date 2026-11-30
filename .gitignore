@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+.npm-cache/
+.runtime/
+
+# Local configuration and generated audio
+backend/.env
+backend/knowledge/.responses_th.lock
+frontend/.env.local
+backend/storage/audio/*
+!backend/storage/audio/.gitkeep
+
+# Native build output
+robot_bridge/build/
+
+# Local tools, generated reports, and private configuration
+tmp/
+output/
+.vscode/
+*.tsbuildinfo
+*.pem
+*.key
+*.pfx
+*.p12
+*.backup.*
+*.before-whisper.*
+.env
+.env.*
+!.env.example
