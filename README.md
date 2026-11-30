@@ -16,3 +16,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/server.ps1 -Action S
 การส่งเสียงไปลำโพง G1 ใช้ตัวส่งเสียง SDK2 ผ่าน DDS ตั้ง `ROBOT_AUDIO_ENABLED=false` ไว้ระหว่างทดสอบเว็บ ตัวจำลองและท่าไหว้ในเว็บใช้สำหรับดูตัวอย่างบนคอม
 
 ความคืบหน้าเพิ่มเติมอยู่ใน [PROJECT_STATUS.md](PROJECT_STATUS.md) และ [Issue #1](https://github.com/pleumsomkiat/Portfolio/issues/1)
+
+## แหล่งดาวน์โหลด SDK และโมเดล
+
+- โหลด Inspire Hand SDK และ Unitree SDK2 Python ที่ระบุเวอร์ชันไว้ด้วย `git submodule update --init --recursive`
+- โมเดลถอดเสียงออฟไลน์ที่ใช้กับ G1 คือ [Thai Whisper Distil Large v3 สำหรับ CTranslate2](https://huggingface.co/devkubnet/whisper-th-distill-ct2) ดาวน์โหลดไฟล์ `config.json`, `model.bin`, `preprocessor_config.json`, `tokenizer.json` และ `vocabulary.json` จาก commit `ac77eac5786e0eaa0fbd54d4471986e7fa2bb340` ลงใน `.runtime/models/whisper-th-distill-ct2` แล้วตั้ง `STT_MODEL=.runtime/models/whisper-th-distill-ct2` ใน `backend/.env`
+- วิธีโหลดโมเดลเสียงผู้ชาย MakHamTTS อยู่ใน [คู่มือติดตั้งภาษาไทย](README.th.md)
